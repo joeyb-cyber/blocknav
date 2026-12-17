@@ -296,6 +296,12 @@ sand:(x,y,r)=>pick(r,[[.3,'#d8cc8a'],[.7,'#e2d798'],[1,'#ccbf7c']]),
 gravel:(x,y,r)=>pick(r,[[.2,'#6d6560'],[.45,'#857c77'],[.7,'#958d88'],[.9,'#a59e99'],[1,'#5d5652']]),
 dirt:(x,y,r)=>pick(r,[[.25,'#7a5634'],[.6,'#8b6640'],[.9,'#9a7550'],[1,'#6a4a2c']]),
 bricks:(x,y,r)=>(y%8===7||(y<8?x%16===15:(x+8)%16===15))?'#585858':pick(r,[[.3,'#7d7d7d'],[.8,'#8b8b8b'],[1,'#9a9a9a']]),
+planks:(x,y,r)=>(y%4===3||(x+((y>>2)%2)*8)%16===0)?'#6b4b24':pick(r,[[.35,'#9c7240'],[.75,'#a87c47'],[1,'#b58a52']]),
+redbrick:(x,y,r)=>(y%4===3||(x+((y>>2)%2)*4)%8===7)?'#c9bdb0':pick(r,[[.4,'#9c4a3a'],[.8,'#a85543'],[1,'#8e4232']]),
+sandstone:(x,y,r)=>(y%5===4)?'#bba96c':pick(r,[[.4,'#d6c78c'],[.8,'#dfd197'],[1,'#cbbb7e']]),
+cobble:(x,y,r)=>{const sx=(x+((y>>2)%2)*2)%4,sy=y%4;return (sx===3||sy===3)?'#4a4a4a':pick(r,[[.3,'#7a7a7a'],[.6,'#8a8a8a'],[.85,'#999999'],[1,'#6b6b6b']]);},
+quartz:(x,y,r)=>(x===0||y===0)?'#cfc8ba':pick(r,[[.5,'#ece7dc'],[1,'#e3ddd0']]),
+windows:(x,y,r)=>(x%4===0||y%4===0)?'#c9ced4':((x%4===1&&y%4===1)?'#a9c8ea':pick(r,[[.6,'#5b84b1'],[1,'#6993c0']])),
 rail:(x,y,r)=>(y===3||y===11)?'#dcdcdc':(y===4||y===12)?'#9a9a9a':(y>0&&y<15&&x%8>1&&x%8<6)?pick(r,[[.5,'#6b4a2b'],[1,'#7a5633']]):null
 };
 function texImage(name){
@@ -318,6 +324,10 @@ let view3d=LS.get('view3d',true);
 /* ---------- map style: the block world ---------- */
 const W=(a,b,c,d)=>['interpolate',['exponential',2],['zoom'],12,['match',['get','class'],['motorway','trunk'],a*3,['primary','secondary'],a*2,a],20,['match',['get','class'],['motorway','trunk'],b,['primary','secondary'],c,d],24,['match',['get','class'],['motorway','trunk'],b*16,['primary','secondary'],c*16,d*16]];
 const LW=(a,b)=>['interpolate',['exponential',2],['zoom'],12,a,20,b,24,b*16];
+/* each building gets its own block type, picked from its map id and height */
+const BH=['coalesce',['get','render_height'],6];
+const SEED=['+',['to-number',['coalesce',['id'],0],0],['floor',['*',BH,7]],['floor',['*',['coalesce',['get','render_min_height'],0],3]]];
+const pickTex=l=>['match',['%',SEED,l.length],...l.slice(0,-1).flatMap((t,i)=>[i,t]),l[l.length-1]];
 const ROADS=['match',['get','class'],['motorway','trunk','primary','secondary','tertiary','minor','service','busway'],true,false];
 const STYLE={version:8,glyphs:'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
  sources:{omt:{type:'vector',url:'https://tiles.openfreemap.org/planet'},route:{type:'geojson',data:{type:'FeatureCollection',features:[]}}},
@@ -334,7 +344,7 @@ const STYLE={version:8,glyphs:'https://tiles.openfreemap.org/fonts/{fontstack}/{
   {id:'route-glow',type:'line',source:'route',layout:{'line-join':'round','line-cap':'round'},paint:{'line-color':'#ffd23f','line-opacity':.6,'line-blur':3,'line-width':LW(6,80)}},
   {id:'route',type:'line',source:'route',layout:{'line-join':'round'},paint:{'line-pattern':'rail','line-width':LW(5,60)}},
   {id:'buildings',type:'fill-extrusion',source:'omt','source-layer':'building',minzoom:14,filter:['!=',['get','hide_3d'],true],paint:{
-    'fill-extrusion-pattern':'bricks',
+    'fill-extrusion-pattern':['case',['>=',BH,20],pickTex(['windows','bricks','quartz','windows']),pickTex(['planks','redbrick','sandstone','cobble','quartz','bricks','planks','redbrick'])],
     'fill-extrusion-height':['*',3,['ceil',['/',['coalesce',['get','render_height'],6],3]]],
     'fill-extrusion-base':['*',3,['floor',['/',['coalesce',['get','render_min_height'],0],3]]],
     'fill-extrusion-opacity':1}},
@@ -414,7 +424,7 @@ function onPos(f){
   if(!ride.on&&map){
     if(firstFix){firstFix=false;if(!S.dest)map.jumpTo({center:ll(p),zoom:16.5,pitch:view3d?50:0});}
     else if(S.follow){
-      if(S.nav)map.easeTo({center:ll(S.navPt||p),bearing:S.heading,pitch:view3d?60:0,zoom:Math.max(map.getZoom(),zoomFor()),duration:900});
+      if(S.nav)map.easeTo({center:ll(S.navPt||p),bearing:S.heading,pitch:0,zoom:Math.max(map.getZoom(),zoomFor()),duration:900});
       else map.easeTo({center:ll(p),duration:600});
     }
   }
@@ -475,7 +485,7 @@ function startNav(){
   S.nav=true;S.follow=true;$('plan').hidden=true;$('sign').hidden=false;$('search').hidden=true;
   speak('Starting route. '+instr(S.route.steps[0]));wake();
   const p=S.pos||S.route.C[0];navTick(p,10);placeMe(S.navPt||p);
-  if(map&&!S.sim)map.easeTo({center:ll(S.navPt||p),zoom:zoomFor(),pitch:view3d?60:0,bearing:S.heading,duration:1200});
+  if(map&&!S.sim)map.easeTo({center:ll(S.navPt||p),zoom:zoomFor(),pitch:0,bearing:S.heading,duration:1200});
   hud();sync();
 }
 function stopNav(){
@@ -534,7 +544,7 @@ function startRide(){
 function stopRide(){
   if(!ride.on)return;ride.on=false;clearTimeout(ride.t0);cancelAnimationFrame(ride.raf);S.sim=false;
   $('ride').hidden=true;$('bottom').hidden=false;meEl.style.visibility='';
-  if(map)map.easeTo({pitch:view3d?50:0,zoom:17,duration:1200});
+  if(map)map.easeTo({pitch:S.nav?0:(view3d?50:0),zoom:17,duration:1200});
   sync();
 }
 function rideFrame(t){
@@ -619,7 +629,7 @@ $('results').addEventListener('click',e=>{
 /* ---------- hotbar ---------- */
 function recenter(){
   S.follow=true;const p=S.navPt||S.pos;
-  if(p&&map)map.easeTo({center:ll(p),zoom:Math.max(map.getZoom(),zoomFor()),pitch:view3d?(S.nav?60:50):0,bearing:S.nav?S.heading:map.getBearing(),duration:800});
+  if(p&&map)map.easeTo({center:ll(p),zoom:Math.max(map.getZoom(),zoomFor()),pitch:S.nav?0:(view3d?50:0),bearing:S.nav?S.heading:map.getBearing(),duration:800});
   else{startGPS(true);toast('Looking for your location…');}
 }
 const SLOTS=[
@@ -628,7 +638,7 @@ const SLOTS=[
  {name:()=>'Recenter',icon:()=>IC.center,on:()=>S.follow,act:recenter},
  {name:()=>'Mode: '+MODE_NAME[S.mode],icon:()=>IC[MODE_ICON[S.mode]],act:()=>{S.mode={car:'bike',bike:'foot',foot:'car'}[S.mode];LS.set('mode',S.mode);if(ride.on)stopRide();replan();}},
  {name:()=>'Voice: '+(S.voice?'on':'off'),icon:()=>S.voice?IC.voice:IC.mute,on:()=>S.voice,act:()=>{S.voice=!S.voice;LS.set('voice',S.voice);if(!S.voice)try{speechSynthesis.cancel();}catch(e){}}},
- {name:()=>'View: '+(view3d?'3D':'top-down'),icon:()=>IC.view,on:()=>view3d,act:()=>{view3d=!view3d;LS.set('view3d',view3d);if(map)map.easeTo({pitch:view3d?(S.nav?60:50):0,duration:700});}},
+ {name:()=>'View: '+(view3d?'3D':'top-down'),icon:()=>IC.view,on:()=>view3d,act:()=>{view3d=!view3d;LS.set('view3d',view3d);if(map)map.easeTo({pitch:S.nav?0:(view3d?50:0),duration:700});}},
  {name:()=>'Ride the route',icon:()=>IC.ride,on:()=>ride.on,act:()=>{ride.on?(stopNav(),showPlan()):startRide();}},
  {name:()=>'Clear route',icon:()=>IC.clear,act:()=>{if(S.nav)stopNav();clearRoute();closeSearch();hud();}}
 ];
