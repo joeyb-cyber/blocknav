@@ -330,13 +330,20 @@ function enableCompass(){
 }
 
 /* ---------- GPS ---------- */
-let watchId=null,prev=null,firstFix=true;
-function startGPS(){
-  if(!('geolocation' in navigator)){toast('This browser has no location access');return;}
-  if(watchId!=null)return;
-  watchId=navigator.geolocation.watchPosition(p=>{if(!S.sim)onPos({lat:p.coords.latitude,lon:p.coords.longitude,acc:p.coords.accuracy,heading:p.coords.heading,speed:p.coords.speed,alt:p.coords.altitude});},
-    e=>toast(e.code===1?'Location is blocked. Allow location for this site in your phone settings, then reload.':'Still looking for a GPS signal…'),
-    {enableHighAccuracy:true,maximumAge:1000,timeout:20000});
+let watchId=null,prev=null,firstFix=true,gps='off';
+function fix(p){gps='ok';if(!S.sim)onPos({lat:p.coords.latitude,lon:p.coords.longitude,acc:p.coords.accuracy,heading:p.coords.heading,speed:p.coords.speed,alt:p.coords.altitude});}
+function gpsErr(e){
+  if(e.code===1){gps='blocked';toast('Location is blocked. On iPhone: Settings > Privacy & Security > Location Services > Safari Websites > While Using, then reload.',9000);}
+  else if(gps!=='ok'){gps='searching';}
+  hud();
+}
+function startGPS(force){
+  if(!('geolocation' in navigator)||!window.isSecureContext){gps='unavailable';toast('Location needs the https:// version of this page');hud();return;}
+  if(watchId!=null&&!force)return;
+  if(watchId!=null)navigator.geolocation.clearWatch(watchId);
+  if(gps!=='ok')gps='searching';hud();
+  navigator.geolocation.getCurrentPosition(fix,gpsErr,{enableHighAccuracy:false,maximumAge:60000,timeout:15000});
+  watchId=navigator.geolocation.watchPosition(fix,gpsErr,{enableHighAccuracy:true,maximumAge:2000,timeout:Infinity});
 }
 function onPos(f){
   const p=[f.lat,f.lon];
@@ -453,26 +460,69 @@ function toggleSim(){
 }
 
 /* ---------- search ---------- */
-let RES=[];
-function openSearch(){$('search').hidden=false;$('plan').hidden=true;renderRecent();setTimeout(()=>$('q').focus(),50);}
+let RES=[],seq=0,typeT=null;
+const KIND={car:'Car dealer',car_repair:'Auto repair',car_parts:'Car parts',fuel:'Gas station',restaurant:'Restaurant',fast_food:'Fast food',cafe:'Cafe',supermarket:'Supermarket',convenience:'Convenience store',bank:'Bank',pharmacy:'Pharmacy',parking:'Parking',hotel:'Hotel',school:'School',university:'University',hospital:'Hospital',hardware:'Hardware store',department_store:'Department store'};
+const kindOf=v=>v?(KIND[v]||(v[0].toUpperCase()+v.slice(1)).replace(/_/g,' ')):'';
+const here=()=>S.pos||[map.getCenter().lat,map.getCenter().lng];
+const uniq=a=>a.filter((v,i)=>v&&a.indexOf(v)===i);
+function openSearch(){$('search').hidden=false;$('plan').hidden=true;if(!$('q').value.trim())renderRecent();setTimeout(()=>$('q').focus(),50);}
 function closeSearch(){if($('search').hidden)return;$('search').hidden=true;if(S.route&&!S.nav)$('plan').hidden=false;}
 function renderList(list,head){
-  RES=list;
-  $('results').innerHTML=(head?`<h3>${esc(head)}</h3>`:'')+list.map((r,i)=>`<button class="res" data-i="${i}" type="button"><b>${esc(r.name)}</b><span>${esc(r.sub||'')}</span>${S.pos?`<em>${esc(fmtDist(dist(S.pos,[r.lat,r.lon])))}</em>`:''}</button>`).join('');
+  RES=list;const c=here();
+  $('results').innerHTML=(head?`<h3>${esc(head)}</h3>`:'')+list.map((r,i)=>`<button class="res" data-i="${i}" type="button"><b>${esc(r.name)}</b><span>${esc(r.sub||'')}</span><em>${esc(fmtDist(dist(c,[r.lat,r.lon])))}</em></button>`).join('');
 }
-function renderRecent(){const r=LS.get('recent',[]);if(r.length)renderList(r,'Recent');else $('results').innerHTML='<p class="dim">Search a place, or long-press the map to drop a pin.</p>';}
-async function search(q){
-  const c=S.pos||[map.getCenter().lat,map.getCenter().lng],vb=[c[1]-.5,c[0]+.35,c[1]+.5,c[0]-.35].join(',');
-  const r=await fetch(`https://nominatim.openstreetmap.org/search?format=jsonv2&limit=6&accept-language=en&viewbox=${vb}&q=${encodeURIComponent(q)}`);
-  if(!r.ok)throw new Error('Search error');
+function renderRecent(){const r=LS.get('recent',[]);if(r.length)renderList(r,'Recent');else $('results').innerHTML='<p class="dim">Type a place, brand or address. Results nearby come first.</p>';}
+/* Photon: fast, location-biased, works as you type */
+async function photon(q){
+  const c=here(),r=await fetch(`https://photon.komoot.io/api/?q=${encodeURIComponent(q)}&lat=${c[0].toFixed(4)}&lon=${c[1].toFixed(4)}&limit=12&lang=en`);
+  if(!r.ok)throw new Error('photon');
+  return ((await r.json()).features||[]).map(f=>{const p=f.properties||{},g=f.geometry.coordinates,st=uniq([p.housenumber,p.street]).join(' ');
+    const k=p.osm_key==='place'||p.osm_key==='highway'||p.osm_key==='boundary'?'':kindOf(p.osm_value);
+    return {name:p.name||st||p.city||'Place',sub:uniq([k,st,p.city||p.county,p.state]).join(' · '),lat:g[1],lon:g[0]};});
+}
+/* Overpass: every place nearby whose name or brand matches (dealers, stores, gas stations) */
+async function overpass(q){
+  const t=q.replace(/[^\p{L}\p{N} &'-]/gu,'').trim();if(t.length<2)return [];
+  const c=here(),a=`(around:40000,${c[0].toFixed(5)},${c[1].toFixed(5)})`;
+  const ql=`[out:json][timeout:15];(nwr["name"~"${t}",i]${a};nwr["brand"~"${t}",i]${a};);out center tags 60;`;
+  const r=await fetch('https://overpass-api.de/api/interpreter?data='+encodeURIComponent(ql));
+  if(!r.ok)throw new Error('overpass');
+  return ((await r.json()).elements||[]).filter(e=>e.tags&&!e.tags.highway&&!e.tags.route&&!e.tags.boundary&&(e.lat!=null||e.center)).map(e=>{const g=e.tags,st=uniq([g['addr:housenumber'],g['addr:street']]).join(' ');
+    return {name:g.name||g.brand||'Place',sub:uniq([kindOf(g.shop||g.amenity||g.tourism||g.leisure||g.office||g.craft||''),st,g['addr:city']]).join(' · '),lat:e.lat??e.center.lat,lon:e.lon??e.center.lon};});
+}
+async function nominatim(q){
+  const c=here(),vb=[c[1]-.5,c[0]+.35,c[1]+.5,c[0]-.35].join(',');
+  const r=await fetch(`https://nominatim.openstreetmap.org/search?format=jsonv2&limit=8&accept-language=en&viewbox=${vb}&q=${encodeURIComponent(q)}`);
+  if(!r.ok)throw new Error('nominatim');
   return (await r.json()).map(j=>{const parts=String(j.display_name||'').split(',').map(s=>s.trim());
     return {name:j.name||parts[0]||'Place',sub:parts.slice(j.name&&j.name===parts[0]?1:0).slice(0,3).join(', '),lat:+j.lat,lon:+j.lon};});
 }
-$('sf').addEventListener('submit',async e=>{
-  e.preventDefault();const q=$('q').value.trim();if(!q)return;$('q').blur();
-  $('results').innerHTML='<p class="dim">Searching…</p>';
-  try{const list=await search(q);if(list.length)renderList(list);else $('results').innerHTML='<p class="dim">Nothing found. Try adding the city.</p>';}
-  catch(err){$('results').innerHTML='<p class="dim">Search failed. Check your connection.</p>';}
+/* nearby matches first (closest on top), then the best other matches; drop duplicates */
+function merge(op,ph){
+  const c=here(),close=r=>dist(c,[r.lat,r.lon])<80000,near=[...op,...ph.filter(close)],rest=ph.filter(r=>!close(r)),out=[],seen=r=>out.some(o=>o.name.toLowerCase()===r.name.toLowerCase()&&dist([o.lat,o.lon],[r.lat,r.lon])<250);
+  for(const r of [...near].sort((x,y)=>dist(c,[x.lat,x.lon])-dist(c,[y.lat,y.lon])))if(isFinite(r.lat)&&!seen(r))out.push(r);
+  for(const r of rest)if(isFinite(r.lat)&&!seen(r))out.push(r);
+  return out.slice(0,15);
+}
+async function runSearch(q,deep){
+  const my=++seq;let ph=[],op=[];
+  if(!RES.length||deep)$('results').innerHTML='<p class="dim">Searching nearby…</p>';
+  const pP=photon(q).catch(()=>[]),oP=deep?overpass(q).catch(()=>[]):Promise.resolve([]);
+  ph=await pP;if(my!==seq)return;
+  if(ph.length)renderList(merge([],ph),deep?'Finding more nearby…':'');
+  op=await oP;if(my!==seq)return;
+  if(!ph.length&&!op.length){try{ph=await nominatim(q);}catch(e){}if(my!==seq)return;}
+  const list=merge(op,ph);
+  if(list.length)renderList(list,'Closest first');
+  else $('results').innerHTML='<p class="dim">Nothing found. Try a different spelling or add the city.</p>';
+}
+$('q').addEventListener('input',()=>{
+  clearTimeout(typeT);const q=$('q').value.trim();
+  if(q.length<3){seq++;if(!q)renderRecent();return;}
+  typeT=setTimeout(()=>runSearch(q,false),400);
+});
+$('sf').addEventListener('submit',e=>{
+  e.preventDefault();clearTimeout(typeT);const q=$('q').value.trim();if(!q)return;$('q').blur();runSearch(q,true);
 });
 $('results').addEventListener('click',e=>{
   const b=e.target.closest('.res');if(!b)return;const r=RES[+b.dataset.i];if(!r)return;
@@ -481,7 +531,7 @@ $('results').addEventListener('click',e=>{
 });
 
 /* ---------- hotbar ---------- */
-function recenter(){S.follow=true;const p=S.navPt||S.pos;if(p)map.setView(p,Math.max(map.getZoom(),zoomFor()));else toast('Waiting for GPS…');}
+function recenter(){S.follow=true;const p=S.navPt||S.pos;if(p)map.setView(p,Math.max(map.getZoom(),zoomFor()));else{startGPS(true);toast('Looking for your location…');}}
 const SLOTS=[
  {name:()=>'Search',icon:()=>IC.search,act:openSearch},
  {name:()=>S.nav?'Stop navigation':'Start navigation',icon:()=>S.nav?IC.stop:IC.play,act:()=>{if(S.nav){stopNav();showPlan();}else startNav();}},
@@ -510,7 +560,7 @@ $('debug').addEventListener('click',()=>{mini=!mini;LS.set('mini',mini);$('debug
 function hud(){
   const p=S.pos;
   $('debug').innerHTML=['BlockNav 1.0',
-    p?`XYZ: ${p[0].toFixed(5)} / ${p[1].toFixed(5)}`:'XYZ: waiting for GPS',
+    p?`XYZ: ${p[0].toFixed(5)} / ${p[1].toFixed(5)}`:`XYZ: ${{off:'tap Start',searching:'searching for GPS…',blocked:'location blocked',unavailable:'no location access'}[gps]||'waiting for GPS'}`,
     `Speed: ${Math.round(S.speed*2.237)} mph`,
     `Facing: ${cardinal(S.heading)} (${Math.round(S.heading)}°)`,
     `Alt: ${S.alt!=null?Math.round(S.alt*3.281)+' ft':'--'}`,
