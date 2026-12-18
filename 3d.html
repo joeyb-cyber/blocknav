@@ -320,6 +320,8 @@ const PROF={car:'routed-car',bike:'routed-bike',foot:'routed-foot'};
 const MODE_NAME={car:'Drive',bike:'Bike',foot:'Walk'},MODE_ICON={car:'car',bike:'bike',foot:'walk'};
 const zoomFor=()=>({car:17,bike:17.5,foot:18}[S.mode]);
 let view3d=LS.get('view3d',true);
+/* smooth driving: the cart glides between GPS fixes instead of jumping once a second */
+const NV={on:false,raf:0,last:0,along:null,tAlong:0,tTime:0,prevA:0,prevT:0,v:0,vEst:0,onRoute:false,raw:null,free:null,b:null};
 
 /* ---------- map style: the block world ---------- */
 const W=(a,b,c,d)=>['interpolate',['exponential',2],['zoom'],12,['match',['get','class'],['motorway','trunk'],a*3,['primary','secondary'],a*2,a],20,['match',['get','class'],['motorway','trunk'],b,['primary','secondary'],c,d],24,['match',['get','class'],['motorway','trunk'],b*16,['primary','secondary'],c*16,d*16]];
@@ -420,8 +422,15 @@ function onPos(f){
   if(!prev||dist(prev,p)>=8)prev=p;
   S.pos=p;S.accm=f.acc;S.alt=f.alt;
   if(S.nav)navTick(p,f.acc||10);
-  placeMe(S.navPt||p);
-  if(!ride.on&&map){
+  if(NV.on&&S.nav){
+    const now=performance.now();
+    if(S.navPt){
+      if(NV.prevT&&now>NV.prevT){const dv=(S.progress-NV.prevA)/((now-NV.prevT)/1000);if(dv>=0&&dv<70)NV.vEst=NV.vEst*.6+dv*.4;}
+      NV.prevA=S.progress;NV.prevT=now;NV.tAlong=S.progress;NV.tTime=now;NV.onRoute=true;NV.free=null;
+    }else{NV.onRoute=false;NV.raw=p;NV.prevT=0;}
+    NV.v=S.speed>.5?S.speed:NV.vEst;
+  }else placeMe(S.navPt||p);
+  if(!ride.on&&map&&!(NV.on&&S.nav)){
     if(firstFix){firstFix=false;if(!S.dest)map.jumpTo({center:ll(p),zoom:16.5,pitch:view3d?50:0});}
     else if(S.follow){
       if(S.nav)map.easeTo({center:ll(S.navPt||p),bearing:S.heading,pitch:0,zoom:Math.max(map.getZoom(),zoomFor()),duration:900});
@@ -433,13 +442,25 @@ function onPos(f){
 }
 
 /* ---------- routing ---------- */
-async function getRoute(from,to){
-  const u=`https://routing.openstreetmap.de/${PROF[S.mode]}/route/v1/driving/${from[1]},${from[0]};${to[1]},${to[0]}?overview=full&geometries=geojson&steps=true`;
-  const r=await fetch(u);if(!r.ok)throw new Error('Route server error ('+r.status+')');
-  const j=await r.json();if(j.code!=='Ok'||!j.routes?.length)throw new Error('No route found there');
-  return j.routes[0];
+async function fetchJSON(u,ms=10000){
+  const c=new AbortController(),t=setTimeout(()=>c.abort(),ms);
+  try{const r=await fetch(u,{signal:c.signal});if(!r.ok)throw new Error('Route server error ('+r.status+')');return await r.json();}
+  finally{clearTimeout(t);}
 }
-function loadRoute(rt){S.route=buildRoute(rt);S.lastIdx=0;S.progress=0;S.spoken={};S.off=0;S.k=null;setRouteLine(S.route.C);}
+/* hd = the way you're facing; it stops reroutes from telling you to U-turn when a road ahead works */
+async function getRoute(from,to,hd){
+  const coords=`${from[1]},${from[0]};${to[1]},${to[0]}`,q='?overview=full&geometries=geojson&steps=true';
+  const hosts=[`https://routing.openstreetmap.de/${PROF[S.mode]}/route/v1/driving/`];
+  if(S.mode==='car')hosts.push('https://router.project-osrm.org/route/v1/driving/');
+  const hints=hd!=null&&isFinite(hd)?[`&bearings=${Math.round((hd%360+360)%360)},70;`,'']:[''];
+  let err=null;
+  for(const h of hosts)for(const b of hints){
+    try{const j=await fetchJSON(h+coords+q+b);if(j.code==='Ok'&&j.routes?.length)return j.routes[0];err=new Error('No route found there');}
+    catch(e){err=e.name==='AbortError'?new Error('Route server timed out'):e;}
+  }
+  throw err||new Error('Routing failed');
+}
+function loadRoute(rt){S.route=buildRoute(rt);S.lastIdx=0;S.progress=0;S.spoken={};S.off=0;S.k=null;NV.along=null;NV.prevT=0;setRouteLine(S.route.C);}
 const centerPt=()=>{const c=map?map.getCenter():{lat:39.83,lng:-98.58};return [c.lat,c.lng];};
 function startPoint(){return S.pos||(S.route&&S.route.C[0])||centerPt();}
 function fitRoute(){
@@ -462,9 +483,13 @@ async function replan(){
   hud();
 }
 async function reroute(p){
-  const now=Date.now();if(S.rerouting||now-S.lastReroute<12000)return;
-  S.lastReroute=now;S.rerouting=true;speak('Rerouting');label('Rerouting…');
-  try{loadRoute(await getRoute(p,S.dest));}catch(e){toast('Reroute failed, trying again soon');}
+  const now=Date.now();if(S.rerouting||!S.dest||now-S.lastReroute<7000)return;
+  S.lastReroute=now;S.rerouting=true;label('Rerouting…');
+  if(!S.saidReroute){speak('Rerouting');S.saidReroute=true;}
+  try{
+    loadRoute(await getRoute(p,S.dest,S.speed>2?S.heading:null));
+    S.saidReroute=false;if(S.nav&&S.pos)navTick(S.pos,10);hud();
+  }catch(e){toast('Can’t reach the route server, trying again…',2500);S.lastReroute=Date.now()-4000;}
   S.rerouting=false;
 }
 function showPlan(){
@@ -485,11 +510,42 @@ function startNav(){
   S.nav=true;S.follow=true;$('plan').hidden=true;$('sign').hidden=false;$('search').hidden=true;
   speak('Starting route. '+instr(S.route.steps[0]));wake();
   const p=S.pos||S.route.C[0];navTick(p,10);placeMe(S.navPt||p);
-  if(map&&!S.sim)map.easeTo({center:ll(S.navPt||p),zoom:zoomFor(),pitch:0,bearing:S.heading,duration:1200});
+  if(map&&!S.sim){map.easeTo({center:ll(S.navPt||p),zoom:zoomFor(),pitch:0,bearing:S.heading,duration:1200});setTimeout(()=>{if(S.nav&&!S.sim)navLoopStart();},1250);}
   hud();sync();
 }
+function navLoopStart(){
+  if(NV.on||!map)return;NV.on=true;NV.along=null;NV.b=null;NV.prevT=0;NV.onRoute=!!S.navPt;NV.tAlong=S.progress;NV.tTime=performance.now();
+  NV.last=performance.now();NV.raf=requestAnimationFrame(navFrame);
+}
+function navLoopStop(){
+  if(!NV.on)return;NV.on=false;cancelAnimationFrame(NV.raf);
+  if(map)map.setPadding({top:0,bottom:0,left:0,right:0});
+}
+function navFrame(t){
+  if(!NV.on)return;const dt=Math.min(.1,(t-NV.last)/1000);NV.last=t;
+  const R=S.route;let pt=null,tb=null;
+  if(R&&NV.onRoute){
+    const v=NV.v<.7?0:Math.min(NV.v,60),target=NV.tAlong+v*Math.min(2,(t-NV.tTime)/1000);
+    if(NV.along==null||Math.abs(target-NV.along)>80)NV.along=target;
+    else{NV.along+=v*dt;NV.along+=(target-NV.along)*Math.min(1,dt*1.8);}
+    NV.along=Math.max(0,Math.min(R.total,NV.along));
+    const q=pointAt(R.C,R.cum,NV.along),ah=pointAt(R.C,R.cum,NV.along+25).pt;pt=q.pt;
+    if(dist(pt,ah)>1)tb=bearing(pt,ah);
+  }else if(NV.raw){
+    if(!NV.free)NV.free=NV.raw;else{const k=Math.min(1,dt*3);NV.free=[NV.free[0]+(NV.raw[0]-NV.free[0])*k,NV.free[1]+(NV.raw[1]-NV.free[1])*k];}
+    pt=NV.free;tb=S.heading;
+  }
+  if(pt){
+    if(tb==null)tb=NV.b==null?S.heading:NV.b;
+    if(NV.b==null)NV.b=tb;else{const d=((tb-NV.b+540)%360)-180;NV.b=(NV.b+d*Math.min(1,dt*2.5)+360)%360;}
+    if(me){me.setLngLat(ll(pt));me.setRotation(NV.b);}
+    if(S.follow)map.jumpTo({center:ll(pt),bearing:NV.b,pitch:0,padding:{top:Math.round(map.getContainer().clientHeight*.3),bottom:0,left:0,right:0}});
+    S.heading=NV.b;drawCompass();
+  }
+  NV.raf=requestAnimationFrame(navFrame);
+}
 function stopNav(){
-  S.nav=false;stopRide();S.navPt=null;$('sign').hidden=true;unwake();
+  S.nav=false;navLoopStop();stopRide();S.navPt=null;$('sign').hidden=true;unwake();
   if(S.route)setRouteLine(S.route.C);
   if(S.pos)placeMe(S.pos);
   hud();sync();
@@ -532,7 +588,7 @@ $('rexit').onclick=()=>{stopNav();showPlan();fitRoute();};
 function startRide(){
   if(!S.route){toast('Pick a destination first, then ride it');return;}
   if(!map){toast('The 3D map isn’t available here');return;}
-  S.sim=true;if(!S.nav)startNav();
+  S.sim=true;navLoopStop();if(!S.nav)startNav();
   ride.on=true;ride.paused=false;ride.a=S.progress||0;$('rpause').textContent='Pause';
   const R=S.route,q=pointAt(R.C,R.cum,ride.a),off=rideCam(q.pt[0]),ah=pointAt(R.C,R.cum,ride.a+off);
   ride.b=bearing(q.pt,pointAt(R.C,R.cum,ride.a+20).pt);
@@ -629,7 +685,8 @@ $('results').addEventListener('click',e=>{
 /* ---------- hotbar ---------- */
 function recenter(){
   S.follow=true;const p=S.navPt||S.pos;
-  if(p&&map)map.easeTo({center:ll(p),zoom:Math.max(map.getZoom(),zoomFor()),pitch:S.nav?0:(view3d?50:0),bearing:S.nav?S.heading:map.getBearing(),duration:800});
+  if(p&&map&&S.nav&&NV.on){map.setZoom(Math.max(map.getZoom(),zoomFor()));}
+  else if(p&&map)map.easeTo({center:ll(p),zoom:Math.max(map.getZoom(),zoomFor()),pitch:S.nav?0:(view3d?50:0),bearing:S.nav?S.heading:map.getBearing(),duration:800});
   else{startGPS(true);toast('Looking for your location…');}
 }
 const SLOTS=[
